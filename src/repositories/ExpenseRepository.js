@@ -122,7 +122,7 @@ class ExpenseRepository {
     }
     const list = await Expense.findAll({
       where,
-      attributes: ['user_id', 'amount', 'bonus', 'bonus_user_id', 'own_amount', 'month', 'year', 'is_shared', 'is_credit_card'],
+      attributes: ['user_id', 'amount', 'bonus', 'bonus_user_id', 'own_amount', 'date', 'month', 'year', 'is_shared', 'is_credit_card'],
     });
     return list.map(e => e.get({ plain: true }));
   }

@@ -3,47 +3,102 @@ const Expense = require('../models/Expense');
 /** Deduplication tolerance: amounts within ±AMOUNT_TOLERANCE are considered equal. */
 const AMOUNT_TOLERANCE = 1;
 
+const STOPWORDS = new Set([
+  'de', 'la', 'el', 'en', 'y', 'con', 'por', 'para', 'las', 'los', 'del',
+  'compra', 'compras', 'pago', 'pagos', 'cuota', 'cuotas', 'total', 'monto',
+  'webpay', 'merpago', 'mercadopago', 'flow', 'transbank', 'tbk', 'khipu',
+  'mach', 'tenpo', 'chile', 'santiago', 'providencia', 'condes', 'vitacura',
+  'nunoa', 'sucursal', 'local', 'pos', 'cl', 'sa', 'spa', 'ltda',
+]);
+
+const IGNORED_LEARNED_CATEGORIES = new Set(['otro', 'otros']);
+
 /**
  * Normalize a description string for keyword extraction:
- * lowercase, remove accents, strip non-alphanumeric chars.
+ * strips installment suffixes, lowercases, removes accents, turns separators into spaces.
  */
 function normalizeDesc(s) {
   return (s || '')
+    .replace(/\(\d+\/\d+\)\s*Total monto:.*$/i, '')
+    .replace(/Total monto:.*$/i, '')
     .toLowerCase()
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '') // remove accents
-    .replace(/[^a-z0-9\s]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim();
 }
 
-/**
- * Extract meaningful keywords (words longer than 3 chars) from a description.
- */
-function extractKeywords(s) {
-  return normalizeDesc(s).split(/\s+/).filter(w => w.length > 3);
+function merchantKey(s) {
+  return normalizeDesc(s)
+    .split(' ')
+    .filter(w => w && !/^\d+$/.test(w))
+    .join(' ');
 }
 
 /**
- * Given a row description and a list of existing expenses (with description + category),
- * return the most frequently matched category, or null if no match.
+ * Extract meaningful keywords (length >= 2, non-numeric, excluding noise stopwords).
+ * Falls back to non-numeric tokens if all tokens were stopwords.
+ */
+function extractKeywords(s) {
+  const tokens = normalizeDesc(s)
+    .split(/\s+/)
+    .filter(w => w.length >= 2 && !/^\d+$/.test(w));
+  const meaningful = tokens.filter(w => !STOPWORDS.has(w));
+  return meaningful.length > 0 ? meaningful : tokens;
+}
+
+/**
+ * Given a row description and historical expenses (ordered most recent first),
+ * return the best matching learned category, or null if no meaningful match.
  */
 function suggestCategory(rowDesc, existingWithCats) {
-  const rowKw = extractKeywords(rowDesc);
-  if (rowKw.length === 0) return null;
+  const rowNorm = normalizeDesc(rowDesc);
+  if (!rowNorm) return null;
+  const rowMerchant = merchantKey(rowDesc);
 
-  const votes = {};
-  for (const e of existingWithCats) {
-    if (!e.category || !e.description) continue;
-    const existKw = extractKeywords(e.description);
-    const hasOverlap = rowKw.some(k => existKw.includes(k));
-    if (hasOverlap) {
-      votes[e.category] = (votes[e.category] || 0) + 1;
+  const candidates = existingWithCats.filter(
+    e => e.category && !IGNORED_LEARNED_CATEGORIES.has(e.category.toLowerCase()) && e.description
+  );
+  if (candidates.length === 0) return null;
+
+  // 1. Exact normalized description match (most recent wins)
+  for (const e of candidates) {
+    if (normalizeDesc(e.description) === rowNorm) {
+      return e.category;
     }
   }
 
+  // 2. Exact merchant signature ignoring trailing/reference numbers (most recent wins)
+  if (rowMerchant) {
+    for (const e of candidates) {
+      if (merchantKey(e.description) === rowMerchant) {
+        return e.category;
+      }
+    }
+  }
+
+  // 3. Specificity- and recency-weighted keyword overlap
+  const rowKw = extractKeywords(rowDesc);
+  if (rowKw.length === 0) return null;
+
+  const scores = {};
+  candidates.forEach((e, idx) => {
+    const existKw = extractKeywords(e.description);
+    if (existKw.length === 0) return;
+
+    const existSet = new Set(existKw);
+    const matchedCount = rowKw.filter(k => existSet.has(k)).length;
+    if (matchedCount === 0) return;
+
+    const similarity = matchedCount / Math.max(rowKw.length, existKw.length);
+    const recencyWeight = 1 / (1 + idx * 0.05);
+    scores[e.category] = (scores[e.category] || 0) + similarity * recencyWeight;
+  });
+
   let best = null;
-  let bestCount = 0;
-  for (const [cat, count] of Object.entries(votes)) {
-    if (count > bestCount) { bestCount = count; best = cat; }
+  let bestScore = 0;
+  for (const [cat, score] of Object.entries(scores)) {
+    if (score > bestScore) { bestScore = score; best = cat; }
   }
   return best;
 }
@@ -74,10 +129,11 @@ class ImportService {
   async preview(rows, userId) {
     if (!rows || rows.length === 0) return { newExpenses: [], possibleDuplicates: [] };
 
-    // Fetch all expenses for this user — used for deduplication and category learning.
+    // Fetch all expenses for this user ordered most recent first — used for deduplication and category learning.
     const existing = await Expense.findAll({
       where: { user_id: userId },
       attributes: ['amount', 'date', 'description', 'category'],
+      order: [['date', 'DESC'], ['created_at', 'DESC'], ['id', 'DESC']],
       raw: true,
     });
 

@@ -1,14 +1,29 @@
 const ExpenseRepository = require('../repositories/ExpenseRepository');
 const UserRepository = require('../repositories/UserRepository');
 const MonthlySettingRepository = require('../repositories/MonthlySettingRepository');
+const DebtPaymentRepository = require('../repositories/DebtPaymentRepository');
+const {
+  MIN_START_YEAR,
+  MIN_START_MONTH,
+  toDateStr,
+  parseDateParts,
+  resolveBudgetPeriod,
+  isPeriodFrom,
+  isPeriodInRange,
+  createValidationError,
+} = require('../utils/periodBoundary');
 
 class ExpenseService {
   async getExpenses(month, year, userIds, budgetStartDay = 1) {
+    const parsedYear = parseInt(year, 10);
     if (month) {
-      return ExpenseRepository.findByBudgetPeriod(parseInt(month), parseInt(year), budgetStartDay, userIds);
-    } else {
-      return ExpenseRepository.findByYear(parseInt(year), userIds);
+      const parsedMonth = parseInt(month, 10);
+      if (!isPeriodFrom(parsedYear, parsedMonth)) return [];
+      return ExpenseRepository.findByBudgetPeriod(parsedMonth, parsedYear, budgetStartDay, userIds);
     }
+    if (parsedYear < MIN_START_YEAR) return [];
+    const list = await ExpenseRepository.findByYear(parsedYear, userIds);
+    return list.filter(e => isPeriodFrom(e.year, e.month));
   }
 
   async createExpense(data, userIds) {
@@ -70,6 +85,10 @@ class ExpenseService {
       if (budgetMonth > 12) {
         budgetMonth = 1;
         budgetYear = calendarYear + 1;
+      }
+
+      if (i === 1 && !isPeriodFrom(budgetYear, budgetMonth)) {
+        throw createValidationError('No se pueden registrar gastos anteriores a junio 2026');
       }
       
       const baseDesc = description ? description.trim() : '';
@@ -139,6 +158,10 @@ class ExpenseService {
       budgetYear = calendarYear + 1;
     }
 
+    if (!isPeriodFrom(budgetYear, budgetMonth)) {
+      throw createValidationError('No se pueden registrar gastos anteriores a junio 2026');
+    }
+
     return ExpenseRepository.update(id, {
       user_id,
       amount,
@@ -167,18 +190,26 @@ class ExpenseService {
   }
 
   async getSummary(month, year, userIds, budgetStartDay = 1) {
-    const parsedYear = parseInt(year);
-    const parsedMonth = month ? parseInt(month) : null;
+    const parsedYear = parseInt(year, 10);
+    const parsedMonth = month ? parseInt(month, 10) : null;
+    const isBeforeStart = parsedYear < MIN_START_YEAR || (parsedMonth !== null && !isPeriodFrom(parsedYear, parsedMonth));
 
-    const [users, expenses, settings] = await Promise.all([
+    const [users, rawExpenses, rawSettings] = await Promise.all([
       UserRepository.findByIds(userIds),
-      parsedMonth 
-        ? ExpenseRepository.findByBudgetPeriod(parsedMonth, parsedYear, budgetStartDay, userIds)
-        : ExpenseRepository.findByYear(parsedYear, userIds),
-      parsedMonth
-        ? MonthlySettingRepository.findByMonthAndYear(parsedMonth, parsedYear, userIds)
-        : MonthlySettingRepository.findByYear(parsedYear, userIds)
+      isBeforeStart
+        ? Promise.resolve([])
+        : (parsedMonth
+          ? ExpenseRepository.findByBudgetPeriod(parsedMonth, parsedYear, budgetStartDay, userIds)
+          : ExpenseRepository.findByYear(parsedYear, userIds)),
+      isBeforeStart
+        ? Promise.resolve([])
+        : (parsedMonth
+          ? MonthlySettingRepository.findByMonthAndYear(parsedMonth, parsedYear, userIds)
+          : MonthlySettingRepository.findByYear(parsedYear, userIds))
     ]);
+
+    const expenses = parsedMonth ? rawExpenses : rawExpenses.filter(e => isPeriodFrom(e.year, e.month));
+    const settings = parsedMonth ? rawSettings : rawSettings.filter(s => isPeriodFrom(s.year, s.month));
 
     const totalShared = expenses
       .filter(e => e.is_shared)
@@ -193,12 +224,15 @@ class ExpenseService {
 
     const summary = users.map(user => {
       let salary;
-      if (parsedMonth) {
+      if (isBeforeStart) {
+        salary = 0;
+      } else if (parsedMonth) {
         const custom = settings.find(s => s.user_id === user.id);
         salary = custom ? parseFloat(custom.salary) : parseFloat(user.default_salary || 0);
       } else {
         salary = 0;
-        for (let m = 1; m <= 12; m++) {
+        const startMonth = parsedYear === MIN_START_YEAR ? MIN_START_MONTH : 1;
+        for (let m = startMonth; m <= 12; m++) {
           const custom = settings.find(s => s.user_id === user.id && s.month === m);
           salary += custom ? parseFloat(custom.salary) : parseFloat(user.default_salary || 0);
         }
@@ -322,66 +356,99 @@ class ExpenseService {
     };
   }
   /**
-   * Computes the accumulated balance across all months up to today.
-   * accumulated_balance = sum of (salary - effective_cost) for each month with data.
+   * Computes the accumulated wallet balance across all budget periods up to today.
+   * accumulated_balance = sum of (salary - own_expenses - shared_fronted) per active user period + payments_received - payments_sent.
    */
-  async getAccumulatedBalance(userIds) {
-    const now = new Date();
-    const currentYear  = now.getFullYear();
-    const currentMonth = now.getMonth() + 1;
+  async getAccumulatedBalance(userIds, now = new Date()) {
+    const todayStr = toDateStr(now);
+    const todayParts = {
+      year: now.getFullYear(),
+      month: now.getMonth() + 1,
+      day: now.getDate(),
+    };
 
-    const [users, allExpenses, allSettings] = await Promise.all([
+    const [users, allExpenses, allSettings, payments] = await Promise.all([
       UserRepository.findByIds(userIds),
       ExpenseRepository.findAll(userIds),
       MonthlySettingRepository.findAll(userIds),
+      userIds.length >= 2
+        ? DebtPaymentRepository.findBetweenUsers(userIds[0], userIds[1], todayStr)
+        : Promise.resolve([]),
     ]);
 
-    // Collect all unique month/year keys present in expenses or settings
-    const periodSet = new Set();
-    allExpenses.forEach(e => {
-      if (e.year < currentYear || (e.year === currentYear && e.month <= currentMonth)) {
-        periodSet.add(`${e.year}-${e.month}`);
+    return users.map(user => {
+      const budgetStartDay = user.budget_start_day || 1;
+      const currentPeriod = resolveBudgetPeriod(todayParts, budgetStartDay);
+      if (!isPeriodFrom(currentPeriod.year, currentPeriod.month)) {
+        return { user_id: user.id, name: user.name, accumulated_balance: 0 };
       }
-    });
-    allSettings.forEach(s => {
-      if (s.year < currentYear || (s.year === currentYear && s.month <= currentMonth)) {
-        periodSet.add(`${s.year}-${s.month}`);
-      }
-    });
 
-    // For each user, accumulate balance across all periods
-    const result = users.map(user => {
+      const periodSet = new Set([`${currentPeriod.year}-${currentPeriod.month}`]);
+
+      const userExpenses = [];
+      for (const e of allExpenses) {
+        if (e.user_id !== user.id) continue;
+
+        let expPeriod = { year: e.year, month: e.month };
+        if (!e.is_credit_card && e.date) {
+          const expDateStr = toDateStr(e.date);
+          if (expDateStr > todayStr) continue;
+          expPeriod = resolveBudgetPeriod(parseDateParts(expDateStr), budgetStartDay);
+        }
+
+        if (!isPeriodInRange(expPeriod.year, expPeriod.month, MIN_START_YEAR, MIN_START_MONTH, currentPeriod.year, currentPeriod.month)) {
+          continue;
+        }
+
+        userExpenses.push({ ...e, _budgetYear: expPeriod.year, _budgetMonth: expPeriod.month });
+        periodSet.add(`${expPeriod.year}-${expPeriod.month}`);
+      }
+
+      const userSettings = allSettings.filter(
+        s => s.user_id === user.id && isPeriodInRange(s.year, s.month, MIN_START_YEAR, MIN_START_MONTH, currentPeriod.year, currentPeriod.month)
+      );
+      userSettings.forEach(s => periodSet.add(`${s.year}-${s.month}`));
+
       let accumulated = 0;
-
       for (const key of periodSet) {
         const [yearStr, monthStr] = key.split('-');
-        const y = parseInt(yearStr);
-        const m = parseInt(monthStr);
+        const y = parseInt(yearStr, 10);
+        const m = parseInt(monthStr, 10);
 
-        // Salary for this period
-        const setting = allSettings.find(s => s.user_id === user.id && s.month === m && s.year === y);
+        const setting = userSettings.find(s => s.month === m && s.year === y);
         const salary = setting ? parseFloat(setting.salary) : parseFloat(user.default_salary || 0);
 
-        // Expenses for this period
-        const periodExpenses = allExpenses.filter(e => e.month === m && e.year === y);
+        const periodExpenses = userExpenses.filter(e => e._budgetMonth === m && e._budgetYear === y);
 
         const ownExpenses = periodExpenses
-          .filter(e => e.user_id === user.id && !e.is_shared)
+          .filter(e => !e.is_shared)
           .reduce((sum, e) => sum + parseFloat(e.amount), 0);
 
         // Use actual cash fronted (not theoretical share) so debt owed by partner
         // doesn't inflate the balance — that money isn't in the user's pocket yet.
         const sharedFronted = periodExpenses
-          .filter(e => e.is_shared && e.user_id === user.id)
+          .filter(e => e.is_shared)
           .reduce((sum, e) => sum + parseFloat(e.amount) - parseFloat(e.bonus || 0), 0);
 
         accumulated += salary - (ownExpenses + sharedFronted);
       }
 
+      for (const p of payments) {
+        if (p.date) {
+          const payDateStr = toDateStr(p.date);
+          if (payDateStr > todayStr) continue;
+          const payPeriod = resolveBudgetPeriod(parseDateParts(payDateStr), budgetStartDay);
+          if (!isPeriodInRange(payPeriod.year, payPeriod.month, MIN_START_YEAR, MIN_START_MONTH, currentPeriod.year, currentPeriod.month)) {
+            continue;
+          }
+        }
+        const amt = parseFloat(p.amount || 0);
+        if (p.to_user_id === user.id) accumulated += amt;
+        if (p.from_user_id === user.id) accumulated -= amt;
+      }
+
       return { user_id: user.id, name: user.name, accumulated_balance: Math.round(accumulated) };
     });
-
-    return result;
   }
 }
 

@@ -1,5 +1,6 @@
 const DebtPaymentRepository = require('../repositories/DebtPaymentRepository');
 const ExpenseRepository = require('../repositories/ExpenseRepository');
+const { parseDateParts, resolveBudgetPeriod, isPeriodFrom } = require('../utils/periodBoundary');
 
 class PaymentController {
   /**
@@ -24,6 +25,14 @@ class PaymentController {
       if (month && year) {
         selectedMonth = parseInt(month);
         selectedYear = parseInt(year);
+        if (!isPeriodFrom(selectedYear, selectedMonth)) {
+          return res.json({
+            payments: [],
+            accumulated_debt: 0,
+            partner_id: currentUser.partner_id,
+            breakdown: [],
+          });
+        }
         const budgetStartDay = currentUser.budget_start_day || 1;
         if (budgetStartDay > 1) {
           const endDay = budgetStartDay - 1;
@@ -35,10 +44,17 @@ class PaymentController {
         }
       }
 
-      const [payments, allShared] = await Promise.all([
+      const [rawPayments, rawShared] = await Promise.all([
         DebtPaymentRepository.findBetweenUsers(currentUser.id, currentUser.partner_id, maxDate),
         ExpenseRepository.findAllSharedBetween(userIds, selectedMonth, selectedYear),
       ]);
+
+      const budgetStartDay = currentUser.budget_start_day || 1;
+      const allShared = rawShared.filter(e => isPeriodFrom(e.year, e.month));
+      const payments = rawPayments.filter(p => {
+        const payPeriod = resolveBudgetPeriod(parseDateParts(p.date), budgetStartDay);
+        return isPeriodFrom(payPeriod.year, payPeriod.month);
+      });
 
       // Compute accumulated debt per user from all-time shared expenses
       const debtMap = {}; // debtMap[userId] = how much they effectively paid out of pocket
@@ -102,7 +118,6 @@ class PaymentController {
 
       // Apply payments: from_user paid to_user → reduces their debt / builds credit
       let paymentBalance = 0; // positive = currentUser paid partner (reduces debt)
-      const budgetStartDay = currentUser.budget_start_day || 1;
       for (const p of payments) {
         const pAmt = parseFloat(p.amount);
         if (p.from_user_id === currentUser.id) {
@@ -112,17 +127,7 @@ class PaymentController {
         }
 
         // Group payments for monthly breakdown
-        const pDate = new Date(p.date + 'T00:00:00');
-        let pMonth = pDate.getMonth() + 1;
-        let pYear = pDate.getFullYear();
-
-        if (budgetStartDay > 1 && pDate.getDate() >= budgetStartDay) {
-          pMonth += 1;
-          if (pMonth > 12) {
-            pMonth = 1;
-            pYear += 1;
-          }
-        }
+        const { year: pYear, month: pMonth } = resolveBudgetPeriod(parseDateParts(p.date), budgetStartDay);
         const key = `${pYear}-${pMonth}`;
 
         if (!monthlyBreakdownData[key]) {
@@ -194,6 +199,11 @@ class PaymentController {
 
       if (!to_user_id || !amount || parseFloat(amount) <= 0) {
         return res.status(400).json({ error: 'Datos inválidos' });
+      }
+
+      const payPeriod = resolveBudgetPeriod(parseDateParts(date || new Date()), req.user.budget_start_day || 1);
+      if (!isPeriodFrom(payPeriod.year, payPeriod.month)) {
+        return res.status(400).json({ error: 'No se pueden registrar transferencias anteriores a junio 2026' });
       }
 
       // Validate both users are partners

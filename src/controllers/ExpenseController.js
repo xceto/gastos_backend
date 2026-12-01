@@ -20,7 +20,7 @@ class ExpenseController {
       const expense = await ExpenseService.createExpense(req.body, userIds);
       res.status(201).json(expense);
     } catch (error) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -34,7 +34,7 @@ class ExpenseController {
       }
       res.json(expense);
     } catch (error) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -104,7 +104,7 @@ class ExpenseController {
             user_id: req.user.id,
             amount: row.amount,
             description: row.description || '',
-            category: row.category || 'otros',
+            category: row.category || 'otro',
             is_shared: !!row.is_shared,
             date: row.date,
             bonus: 0,
@@ -119,7 +119,7 @@ class ExpenseController {
       }
       res.status(201).json({ imported: created.length, expenses: created });
     } catch (error) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
